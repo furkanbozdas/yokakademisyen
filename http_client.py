@@ -1,12 +1,24 @@
 """
-YÖK Akademik Scraper — Async HTTP Client (v3)
+YÖK Akademik Scraper — Async HTTP Client (v4)
 
-Kritik Düzeltme:
-- Her profil isteği için tamamen yeni bir httpx.AsyncClient açılır.
-  YÖK sunucusu, oturum bazlı önbellekleme (session caching) yapar.
-  Aynı session'dan cookie temizlenip istek atılsa bile sunucu,
-  o session'a ait önbelleği döndürür ve hep aynı profil gelir.
-  Çözüm: Her istek için sıfır cookie ile yeni bir TCP bağlantısı.
+Session Cache Bug — Kesin Çözüm:
+  YÖK'ün viewAuthor.jsp sayfası tamamen server-side session bazlı.
+  URL'de authorId parametresi YOK. Sunucu, hangi profili göstereceğini
+  JSESSIONID cookie'sinden anlıyor.
+
+  YANLIŞ yaklaşım (v3):
+    1. Yeni client aç
+    2. Handshake yap (/AkademikArama/ -> 200)  ← SORUN BURASI
+    3. Profil iste -> 302 -> viewAuthor.jsp
+    Handshake, YÖK sunucusunda boş bir session açıyor ve sunucu
+    bu session'a "son profil = default (Aydın Emre Ceviz)" koyuyor.
+    Sonra profil isteği gelince session zaten kirlenmiş oluyor.
+
+  DOĞRU yaklaşım (v4):
+    1. Yeni client aç (handshake YOK)
+    2. Direkt profil isteği at -> 302 döner + JSESSIONID cookie set edilir
+    3. Aynı client, 302'yi takip eder -> viewAuthor.jsp
+    JSESSIONID bu sefer sadece profil isteğiyle oluştu, doğru profil yüklü.
 """
 import asyncio
 import logging
@@ -36,29 +48,25 @@ def _build_headers(referer: Optional[str] = None) -> dict:
 
 async def fetch_profile_isolated(author_id: str, referer: str) -> httpx.Response:
     """
-    Her çağrıda SIFIRDAN yeni AsyncClient açar — YÖK session-cache bug fix.
+    Her çağrıda SIFIRDAN yeni AsyncClient açar.
+    KRİTİK: Handshake YAPILMAZ. Direkt profil isteği ile session başlatılır.
+    Bu şekilde JSESSIONID sadece bu profil için oluşur.
     """
     url = Endpoints.PROFILE_URL
     params = {"islem": "direct", "authorId": author_id}
+    headers = _build_headers(referer)
 
     async with httpx.AsyncClient(
-        follow_redirects=True,
+        follow_redirects=True,   # 302 -> viewAuthor.jsp otomatik takip
         http2=False,
         timeout=httpx.Timeout(ScraperSettings.REQUEST_TIMEOUT),
-        limits=httpx.Limits(max_connections=5, max_keepalive_connections=2),
+        limits=httpx.Limits(max_connections=3, max_keepalive_connections=1),
     ) as client:
-        try:
-            await client.get(
-                f"{Endpoints.BASE_URL}/AkademikArama/",
-                headers=_build_headers(),
-                timeout=10,
-            )
-            await asyncio.sleep(random.uniform(0.15, 0.35))
-        except Exception:
-            pass
+        # ÖNEMLİ: Handshake YOK. Direkt profile git.
+        # İlk istek -> 302 + JSESSIONID set edilir -> viewAuthor.jsp
+        response = await client.get(url, params=params, headers=headers)
 
-        response = await client.get(url, params=params, headers=_build_headers(referer))
-
+        # Block kontrolü
         text_lower = response.text.lower()
         for phrase in LoggingConfig.BLOCK_PHRASES:
             if phrase.lower() in text_lower:

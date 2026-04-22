@@ -1,17 +1,24 @@
 """
-Aşama 3 — Profil Kazıyıcı (v3)
+Aşama 3 — Profil Kazıyıcı (v5)
 
-Kritik Düzeltmeler:
-1. SESSION CACHE BUG: fetch_profile_isolated() her profil için sıfırdan yeni
-   bir httpx.AsyncClient açar. Aynı TCP/session üzerinden cookie temizlenip
-   istek atılsa bile YÖK hep önbellekteki profili döndürüyor. Bu fix ile
-   her profil gerçek bağlantıyla çekiliyor.
+viewAuthor.jsp gerçek HTML yapısı:
+  - <meta name="author"> = SİSTEM YÖNETİCİSİ (KULLANMA)
+  - <tr id="authorInfo_ARID"> > td[1]'in get_text() satırları:
+      [0] UNVAN
+      [1] AD SOYAD
+      [2] link_text (atla)
+      [3] ÜNİV/FAK/BÖLÜM/ANABİLİM/
+      [4] Temel Alan (label)
+      [5] Ana Bilim Dalı (label)
+      [6] Çalışma alanları (virgüllü)
+      [7] email
+  - td[0] > span#spid = araştırmacı_id
+  - td[2] > span#spid2 = author_id doğrulama
+  - span.greenOrcid = ORCID + araştırmacı_id yedek
 
-2. PARSE DÜZELTME: YÖK'ün viewAuthor.jsp sayfasında veriler şu şekilde gelir:
-   - unvan + isim + üniversite BİTİŞİK string (boşluksuz):
-     "DOÇENTUMUT TÜRKABDULLAH GÜL ÜNİVERSİTESİ"
-   - Üniversite adı, Stage 1'de toplanan 208 üniversite listesinden
-     ters arama ile bulunur. Öncesindeki kısım unvan+isim olarak ayrıştırılır.
+  lxml parser <h4>İSİM<h4> ifadesini nested <h4> yapıyor,
+  bu nedenle td.get_text(separator='\n') ile satır satır çözmek
+  en güvenilir yöntemdir.
 """
 import asyncio
 import json
@@ -31,46 +38,23 @@ logger = logging.getLogger(__name__)
 # ── Regex ─────────────────────────────────────────────────────────────────────
 ORCID_RE = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
 EMAIL_RE = re.compile(r"[\w.\-+]+(?:\[at\]|@)[\w.\-]+\.[a-zA-Z]{2,}")
-ARID_RE  = re.compile(r"(?:araştırmacı\s*(?:id|kimlik)\s*[:\-]?\s*)(\d+)", re.I)
+ARID_TEXT_RE = re.compile(r"Araştırmacı\s*ID\s*[:\-]?\s*(\d+)", re.I)
 
-# Unvan kalıpları — uzundan kısaya
-UNVAN_PATTERNS = [
-    "PROF. DR.",
-    "DOÇ. DR.",
-    "DR. ÖĞR. ÜYESİ",
-    "DOKTOR ÖĞRETİM ÜYESİ",
-    "ÖĞR. GÖR. DR.",
-    "ARAŞTIRMA GÖREVLİSİ DR.",
-    "ARAŞTIRMA GÖREVLİSİ",
-    "ÖĞRETİM GÖREVLİSİ",
-    "ÖĞR. GÖR.",
-    "PROFESÖR",
-    "DOÇENT",
-    "UZMAN",
-    "DR.",
+# Bilinen unvanlar (uzundan kısaya)
+UNVANLAR = [
+    "PROFESÖR DR.", "DOÇENT DR.", "DR. ÖĞR. ÜYESİ",
+    "DOKTOR ÖĞRETİM ÜYESİ", "ARAŞTIRMA GÖREVLİSİ DR.",
+    "ÖĞR. GÖR. DR.", "ARAŞTIRMA GÖREVLİSİ", "ÖĞRETİM GÖREVLİSİ",
+    "ÖĞR. GÖR.", "PROFESÖR", "DOÇENT", "UZMAN", "DR.",
+    # Tam Türkçe yazılışlar da gelebilir
+    "PROF. DR.", "DOÇ. DR.",
 ]
 
-UNVAN_CANONICAL = {
-    "PROF. DR.":               "PROFESÖR DR.",
-    "DOÇ. DR.":                "DOÇENT DR.",
-    "DR. ÖĞR. ÜYESİ":         "DR. ÖĞR. ÜYESİ",
-    "DOKTOR ÖĞRETİM ÜYESİ":   "DR. ÖĞR. ÜYESİ",
-    "ÖĞR. GÖR. DR.":           "ÖĞR. GÖR. DR.",
-    "ÖĞR. GÖR.":               "ÖĞR. GÖR.",
-    "ARAŞTIRMA GÖREVLİSİ DR.": "ARAŞTIRMA GÖREVLİSİ DR.",
-    "ARAŞTIRMA GÖREVLİSİ":     "ARAŞTIRMA GÖREVLİSİ",
-    "ÖĞRETİM GÖREVLİSİ":       "ÖĞRETİM GÖREVLİSİ",
-    "PROFESÖR":                "PROFESÖR",
-    "DOÇENT":                  "DOÇENT",
-    "UZMAN":                   "UZMAN",
-    "DR.":                     "DR.",
-}
-
-# ── Üniversite listesi (Stage 1'den) ─────────────────────────────────────────
+# Üniversite listesi cache
 _UNI_NAMES: list[str] = []
 
+
 def _load_uni_names() -> list[str]:
-    """state.db'den üniversite adlarını yükler (uzundan kısaya sıralı)."""
     global _UNI_NAMES
     if _UNI_NAMES:
         return _UNI_NAMES
@@ -80,79 +64,55 @@ def _load_uni_names() -> list[str]:
         conn.close()
         _UNI_NAMES = sorted(
             [r[0].upper().strip() for r in rows if r[0]],
-            key=len,
-            reverse=True,
+            key=len, reverse=True,
         )
     except Exception as e:
         logger.warning("Üniversite listesi yüklenemedi: %s", e)
-        _UNI_NAMES = []
     return _UNI_NAMES
 
 
-# ── Temel Yardımcılar ─────────────────────────────────────────────────────────
-
-def extract_unvan(text: str) -> Optional[str]:
-    text_upper = text.upper()
-    for pattern in UNVAN_PATTERNS:
-        if pattern in text_upper:
-            return UNVAN_CANONICAL.get(pattern, pattern)
-    return None
+def _is_unvan(text: str) -> bool:
+    t = text.upper().strip()
+    return any(t == u or t.startswith(u) for u in UNVANLAR)
 
 
-def strip_unvan(text: str) -> str:
-    text_upper = text.upper()
-    for pattern in UNVAN_PATTERNS:
-        if text_upper.startswith(pattern):
-            return text[len(pattern):].strip()
-    for pattern in UNVAN_PATTERNS:
-        idx = text_upper.find(pattern)
-        if idx != -1:
-            return (text[:idx] + text[idx + len(pattern):]).strip()
-    return text.strip()
+def _is_link_noise(text: str) -> bool:
+    """Navigasyon/buton artıklarını filtrele."""
+    noise = {
+        "listeme ekle", "toggle navigation", "anasayfa", "türkçe", "english",
+        "kişisel bilgiler", "kitaplar", "makaleler", "bildiriler", "projeler",
+        "dersler", "yönetilen tezler", "ödüller", "patentler", "üyelikler",
+        "sanatsal faaliyetler", "idari görevler", "üniversite dışı deneyim",
+        "birlikte çalıştığı kişiler", "akademik görevler", "öğrenim bilgisi",
+        "son güncelleme",
+    }
+    t = text.lower().strip()
+    return t in noise or len(t) <= 1
 
 
-def split_ad_soyad(full_name: str) -> tuple[str, str]:
-    parts = full_name.strip().split()
-    if not parts:
-        return "", ""
-    if len(parts) == 1:
-        return parts[0], ""
-    return " ".join(parts[:-1]), parts[-1]
-
-
-def _find_university_in_text(text: str) -> tuple[Optional[str], str]:
+def _parse_uni_chain(text: str) -> dict:
     """
-    Verilen metinde bilinen üniversite adını arar.
-    Dönüş: (üniversite_adı, üniversiteden_önceki_kısım)
-    Bulamazsa fallback regex dener.
+    'ÜNİV/FAK/BÖLÜM/ANABİLİM DALI/' formatını ayrıştırır.
     """
-    text_upper = text.upper()
-    uni_names = _load_uni_names()
+    result = {"universite": None, "fakulte": None, "bolum": None, "anabilim_dali": None}
+    parts = [p.strip() for p in text.split("/") if p.strip()]
+    for part in parts:
+        pu = part.upper()
+        if "ÜNİVERSİTESİ" in pu and not result["universite"]:
+            result["universite"] = part
+        elif any(k in pu for k in ["FAKÜLTESİ", "YÜKSEKOKULU", "ENSTİTÜSÜ"]) and not result["fakulte"]:
+            result["fakulte"] = part
+        elif any(k in pu for k in ["BÖLÜMÜ", "BÖLÜM"]) and not result["bolum"]:
+            result["bolum"] = part
+        elif "ANABİLİM" in pu and not result["anabilim_dali"]:
+            result["anabilim_dali"] = part
+    return result
 
-    # Önce bilinen isimler listesinden (en uzun önce)
-    for uni in uni_names:
-        idx = text_upper.find(uni)
-        if idx != -1:
-            return text[idx:idx + len(uni)].strip(), text[:idx].strip()
-
-    # Fallback: regex ile ÜNİVERSİTESİ içeren kısım
-    m = re.search(
-        r"([A-ZÇĞİÖŞÜa-zçğışöüÇĞİÖŞÜ\s\-\.]+?ÜNİVERSİTESİ)",
-        text, re.IGNORECASE,
-    )
-    if m:
-        uni = m.group(1).strip()
-        before = text[:m.start()].strip()
-        return uni, before
-
-    return None, text
-
-
-# ── Ana Parse Fonksiyonu ──────────────────────────────────────────────────────
 
 def parse_profile(html: str, author_id: str) -> dict:
     """
-    YÖK viewAuthor.jsp sayfasından profil bilgilerini parse eder.
+    viewAuthor.jsp'den profil parse eder.
+    Strateji: td[1].get_text() satırlarını sırayla oku.
     """
     soup = BeautifulSoup(html, "lxml")
 
@@ -173,140 +133,162 @@ def parse_profile(html: str, author_id: str) -> dict:
         "calisma_alanlari":  None,
     }
 
-    # ── 1. Meta author (en güvenilir isim kaynağı) ───────────────────────────
-    meta = soup.find("meta", attrs={"name": "author"})
-    if meta and meta.get("content"):
-        content_str = meta["content"].strip()
-        name_part   = content_str.split(",")[0].strip()
-        clean_name  = strip_unvan(name_part)
-        if len(clean_name) >= 3:
-            result["ad"], result["soyad"] = split_ad_soyad(clean_name)
-            result["unvan"] = extract_unvan(name_part)
+    # ── 1. ORCID — .greenOrcid (sayfanın her yerine bakılır) ─────────────────
+    orcid_span = soup.find("span", class_="greenOrcid")
+    if orcid_span:
+        orcid_text = orcid_span.get_text()
+        m = ORCID_RE.search(orcid_text)
+        if m:
+            result["orcid_raw"] = m.group(0)
+        m2 = ARID_TEXT_RE.search(orcid_text)
+        if m2:
+            result["arastirmaci_id"] = m2.group(1)
 
-    # ── 2. Gürültü temizleme ─────────────────────────────────────────────────
-    for el in soup(["nav", "header", "footer", "script", "style", "noscript"]):
-        el.decompose()
+    # ── 2. authorInfo_ tr'si bulunuyor mu? ───────────────────────────────────
+    author_tr = soup.find("tr", id=re.compile(r"^authorInfo_"))
 
-    content = (
-        soup.select_one(".col-lg-10")
-        or soup.find("main")
-        or soup.find("body")
-        or soup
-    )
+    if not author_tr:
+        # Yedek: eski yöntem (sayfanın tam metni)
+        logger.debug("authorInfo_ tr bulunamadı, yedek parse deneniyor. authorId=%s", author_id)
+        _fallback_parse(soup, result)
+        return result
 
-    # ── 3. İsim yoksa başlık taglarından dene ────────────────────────────────
-    if not result["ad"]:
-        for sel in ["h2", "h3", ".authorName", ".profileName", ".kisi-ad", ".name"]:
-            el = content.select_one(sel)
-            if el:
-                text = el.get_text(strip=True)
-                clean = strip_unvan(text)
-                if len(clean) >= 3:
-                    result["ad"], result["soyad"] = split_ad_soyad(clean)
-                    if not result["unvan"]:
-                        result["unvan"] = extract_unvan(text)
-                    break
+    tds = author_tr.find_all("td", recursive=False)
+    if len(tds) < 2:
+        _fallback_parse(soup, result)
+        return result
 
-    # ── 4. Sayfa satırlarını tara ────────────────────────────────────────────
-    full_text = content.get_text(separator="\n", strip=True)
-    lines = [l.strip() for l in full_text.split("\n") if l.strip()]
+    # ── 3. Araştırmacı ID — td[0] > span#spid ────────────────────────────────
+    if not result["arastirmaci_id"]:
+        spid = tds[0].find("span", id="spid")
+        if spid:
+            result["arastirmaci_id"] = spid.get_text(strip=True) or None
 
-    for i, line in enumerate(lines):
-        line_upper = line.upper()
+    # ── 4. Bilgi td'sini satır satır oku ─────────────────────────────────────
+    td_info = tds[1]
 
-        # ORCID
-        if not result["orcid_raw"]:
+    # Email: <a href="mailto:"> — tag'dan kesin al
+    email_a = td_info.find("a", href=re.compile(r"^mailto:", re.I))
+    if email_a:
+        result["email_raw"] = email_a.get_text(strip=True)
+
+    # Label'lar: temel alan + ana bilim dalı
+    labels = td_info.find_all("span", class_="label")
+    label_texts = [lb.get_text(strip=True) for lb in labels if lb.get_text(strip=True)]
+    if label_texts:
+        result["temel_alan"] = label_texts[0]
+        if len(label_texts) >= 2:
+            result["ana_bilim_dallari"] = "; ".join(label_texts[1:])
+
+    # td[1]'in tüm metnini satır satır al
+    # separator='\n' ile her tag arası yeni satır
+    raw_text = td_info.get_text(separator="\n", strip=True)
+    lines = [l.strip() for l in raw_text.split("\n") if l.strip()]
+
+    # Satırları sırayla işle
+    # Beklenen sıra: UNVAN, AD SOYAD, (gürültü), ÜNİV/FAK/..., (label metinleri), çalışma alanları, email
+    name_assigned = False
+
+    for line in lines:
+        if not line:
+            continue
+
+        # Gürültüyü atla
+        if _is_link_noise(line):
+            continue
+
+        # Email satırı - zaten tag'dan aldık, atla
+        if "@" in line or "[at]" in line:
+            if not result["email_raw"]:
+                m = EMAIL_RE.search(line)
+                if m:
+                    result["email_raw"] = m.group(0)
+            continue
+
+        # Kurumsal hiyerarşi: / içeriyor ve ÜNİVERSİTESİ var
+        if "/" in line and "ÜNİVERSİTESİ" in line.upper():
+            if not result["universite"]:
+                chain = _parse_uni_chain(line)
+                result.update({k: v for k, v in chain.items() if v and not result.get(k)})
+            continue
+
+        # Label metinleri - zaten tag'dan aldık, atla
+        if result["temel_alan"] and line == result["temel_alan"]:
+            continue
+        if result["ana_bilim_dallari"] and line in result["ana_bilim_dallari"]:
+            continue
+
+        # Unvan
+        if not result["unvan"] and _is_unvan(line):
+            result["unvan"] = line.strip()
+            continue
+
+        # Çalışma alanları: virgüllü uzun metin
+        if (
+            not result["calisma_alanlari"]
+            and "," in line
+            and len(line) > 15
+            and "ÜNİVERSİTESİ" not in line.upper()
+            and not _is_unvan(line)
+            and name_assigned
+        ):
+            result["calisma_alanlari"] = line
+            continue
+
+        # ORCID satırı
+        if not result["orcid_raw"] and ORCID_RE.search(line):
             m = ORCID_RE.search(line)
             if m:
                 result["orcid_raw"] = m.group(0)
-
-        # Email
-        if not result["email_raw"]:
-            m = EMAIL_RE.search(line)
-            if m:
-                result["email_raw"] = m.group(0)
-
-        # Araştırmacı ID
-        if not result["arastirmaci_id"]:
-            m = ARID_RE.search(line)
-            if m:
-                result["arastirmaci_id"] = m.group(1)
-
-        # Temel alan
-        if not result["temel_alan"] and "TEMEL ALANI" in line_upper:
-            result["temel_alan"] = line
-
-        # Slash ile ayrılmış hiyerarşik format
-        # ÜNİVERSİTE/FAKÜLTE/BÖLÜM/ANABİLİM DALI
-        if not result["universite"] and "/" in line and "ÜNİVERSİTESİ" in line_upper:
-            parts = [p.strip() for p in line.split("/") if p.strip()]
-            for part in parts:
-                pu = part.upper()
-                if "ÜNİVERSİTESİ" in pu and not result["universite"]:
-                    uni, before = _find_university_in_text(part)
-                    result["universite"] = uni or part
-                    if before and not result["ad"]:
-                        unvan = extract_unvan(before)
-                        nm    = strip_unvan(before)
-                        if len(nm) >= 3:
-                            result["ad"], result["soyad"] = split_ad_soyad(nm)
-                            result["unvan"] = unvan
-                elif any(k in pu for k in ["FAKÜLTESİ", "YÜKSEKOKULU", "ENSTİTÜSÜ"]):
-                    if not result["fakulte"]:
-                        result["fakulte"] = part
-                elif any(k in pu for k in ["BÖLÜMÜ", "BÖLÜM"]):
-                    if not result["bolum"]:
-                        result["bolum"] = part
-                elif "ANABİLİM" in pu:
-                    if not result["anabilim_dali"]:
-                        result["anabilim_dali"] = part
             continue
 
-        # Boşluksuz birleşik format: UNVANISIMÜNIVERSITE
-        if not result["universite"] and "ÜNİVERSİTESİ" in line_upper:
-            uni, before = _find_university_in_text(line)
-            if uni:
-                result["universite"] = uni
-                if before:
-                    unvan = extract_unvan(before)
-                    nm    = strip_unvan(before)
-                    if not result["unvan"] and unvan:
-                        result["unvan"] = unvan
-                    if not result["ad"] and len(nm) >= 3:
-                        result["ad"], result["soyad"] = split_ad_soyad(nm)
-
-                # Sonraki satırlar fakülte/bölüm
-                if not result["fakulte"]:
-                    for next_line in lines[i+1:i+5]:
-                        nu = next_line.upper()
-                        if any(k in nu for k in ["FAKÜLTESİ", "YÜKSEKOKULU", "ENSTİTÜSÜ"]):
-                            result["fakulte"] = next_line
-                        elif any(k in nu for k in ["BÖLÜMÜ", "BÖLÜM"]) and not result["bolum"]:
-                            result["bolum"] = next_line
-                        elif "ANABİLİM" in nu and not result["anabilim_dali"]:
-                            result["anabilim_dali"] = next_line
-
-    # ── 5. Unvan hâlâ yoksa tüm metinden çek ────────────────────────────────
-    if not result["unvan"]:
-        result["unvan"] = extract_unvan(full_text)
-
-    # ── 6. İsim hâlâ yoksa ilk anlamlı satırdan dene ────────────────────────
-    if not result["ad"]:
-        for line in lines[:15]:
-            clean = strip_unvan(line)
-            # Sadece harf/boşluk içeriyorsa isim adayı
-            if (
-                len(clean) >= 4
-                and re.match(r"^[A-ZÇĞİÖŞÜa-zçğışöüÇĞİÖŞÜ\s\-]+$", clean)
-                and "ÜNİVERSİTESİ" not in clean.upper()
-            ):
-                result["ad"], result["soyad"] = split_ad_soyad(clean)
-                break
+        # İsim: üniversite değil, unvan değil, gürültü değil, kısa-orta uzunluk
+        if (
+            not name_assigned
+            and not result["unvan"] is None  # unvan geldikten sonra bekle
+            and not _is_unvan(line)
+            and "ÜNİVERSİTESİ" not in line.upper()
+            and "/" not in line
+            and len(line) >= 3
+            and re.match(r"^[A-ZÇĞİÖŞÜa-zçğışöüÇĞİÖŞÜ\s\-\.]+$", line)
+        ):
+            parts = line.split()
+            if len(parts) >= 2:
+                result["ad"]    = " ".join(parts[:-1])
+                result["soyad"] = parts[-1]
+                name_assigned = True
+            elif len(parts) == 1:
+                result["ad"]    = parts[0]
+                result["soyad"] = ""
+                name_assigned = True
 
     return result
 
 
-# ── Profil İşleyici ───────────────────────────────────────────────────────────
+def _fallback_parse(soup: BeautifulSoup, result: dict) -> None:
+    """authorInfo_ tr yoksa yedek parse."""
+    for el in soup(["nav", "header", "footer", "script", "style", "noscript"]):
+        el.decompose()
+
+    content = soup.select_one(".col-lg-10") or soup.find("body") or soup
+    text = content.get_text(separator="\n", strip=True)
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+
+    for line in lines:
+        if not result["orcid_raw"]:
+            m = ORCID_RE.search(line)
+            if m:
+                result["orcid_raw"] = m.group(0)
+        if not result["email_raw"]:
+            m = EMAIL_RE.search(line)
+            if m:
+                result["email_raw"] = m.group(0)
+        if not result["universite"] and "/" in line and "ÜNİVERSİTESİ" in line.upper():
+            chain = _parse_uni_chain(line)
+            result.update({k: v for k, v in chain.items() if v and not result.get(k)})
+
+
+# ── Profil işleyici ───────────────────────────────────────────────────────────
 
 async def process_profile(
     author_id: str,
@@ -341,7 +323,14 @@ async def process_profile(
             ad    = profile_data.get("ad") or "?"
             soyad = profile_data.get("soyad") or "?"
             uni   = profile_data.get("universite") or "-"
-            logger.info("[%d/%d] ✓ %s %s | %s", index, total, ad, soyad, uni)
+            email = profile_data.get("email_raw") or ""
+            orcid = profile_data.get("orcid_raw") or ""
+            logger.info(
+                "[%d/%d] ✓ %s %s | %s%s%s",
+                index, total, ad, soyad, uni,
+                f" | {email}" if email else "",
+                f" | {orcid}" if orcid else "",
+            )
             return True
 
         except Exception as e:
@@ -358,8 +347,6 @@ async def process_profile(
     return False
 
 
-# ── Stage 3 Giriş Noktası ─────────────────────────────────────────────────────
-
 async def run_stage3() -> int:
     logger.info("=" * 60)
     logger.info("AŞAMA 3: Profil Kazıma Başlatılıyor...")
@@ -368,12 +355,10 @@ async def run_stage3() -> int:
     state = StateManager()
     await state.init_db()
 
-    # Üniversite listesini önceden yükle
     uni_count = len(_load_uni_names())
     logger.info("Üniversite listesi yüklendi: %d adet", uni_count)
 
     pending_ids = await state.get_pending_academic_ids()
-
     if not pending_ids:
         logger.info("İşlenecek profil bulunamadı.")
         return 0
@@ -387,9 +372,7 @@ async def run_stage3() -> int:
 
     for i, record in enumerate(pending_ids, 1):
         author_id = record.get("author_id") if isinstance(record, dict) else record
-
         if not author_id:
-            logger.warning("[%d/%d] Geçersiz kayıt atlandı: %s", i, total, record)
             continue
 
         ok = await process_profile(author_id, state, i, total)
@@ -398,14 +381,9 @@ async def run_stage3() -> int:
         else:
             errors += 1
 
-        # İlerleme özeti her 100 profilde bir
         if i % 100 == 0:
-            logger.info(
-                "── Özet [%d/%d]: ✓ %d başarılı | ✗ %d hata ──",
-                i, total, success, errors,
-            )
+            logger.info("── Özet [%d/%d]: ✓ %d | ✗ %d ──", i, total, success, errors)
 
-        # İstekler arası bekleme
         await asyncio.sleep(0.5)
 
     logger.info("=" * 60)
